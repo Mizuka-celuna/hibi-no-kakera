@@ -134,8 +134,6 @@ input:focus,textarea:focus{border-color:#c6a9d7;box-shadow:0 0 0 3px #eee5f5}
 #backupBtn{background:#e4f2e9;border:1px solid #cfe5d7;color:#5e8971}
 #restoreBtn{background:#e5effa;border:1px solid #d0e0f2;color:#6685ad}
 #clearSearch{background:#fbe9ee;border:1px solid #f0d3dc;color:#ad7184;white-space:nowrap}
-#reminderBackup{background:#e4f2e9;border:1px solid #cfe5d7;color:#5e8971}
-#reminderLater{background:#f0eaf7;border:1px solid #e1d6ed;color:#86739b}
 #backupBtn:active,#restoreBtn:active,#clearSearch:active{filter:brightness(.97)}
 @media(max-width:380px){.calendar-day{aspect-ratio:.72}}
 </style>
@@ -177,7 +175,8 @@ input:focus,textarea:focus{border-color:#c6a9d7;box-shadow:0 0 0 3px #eee5f5}
  <div id="calendarEmpty" class="empty hidden">この月には、まだ日記がありません。<br>小さな思い出を残してみよう。</div>
  <div class="toolbar"><input id="search" placeholder="タイトル・本文・タグで検索"><button class="secondary" id="clearSearch">クリア</button></div>
  <div id="calendarSearchResults" class="hidden"></div>
- <div class="backup-bar"><button type="button" class="secondary" id="backupBtn">バックアップ</button><button type="button" class="secondary" id="restoreBtn">復元</button><input id="restoreFile" type="file" accept="application/json,.json" hidden></div>
+ <div class="backup-bar"><button type="button" class="secondary" id="backupBtn" disabled>準備中…</button><button type="button" class="secondary" id="restoreBtn">復元</button><input id="restoreFile" type="file" accept="application/json,.json" hidden></div>
+ <div class="backup-reminder" id="backupReminder"><strong>大切な日記を守りましょう</strong><span id="backupReminderText">定期的にスマホ以外の場所にもバックアップを保存することをおすすめします。</span></div>
  <details class="backup-guide">
   <summary>保存先と、別の端末での復元方法</summary>
   <div class="backup-guide-content">
@@ -192,7 +191,6 @@ input:focus,textarea:focus{border-color:#c6a9d7;box-shadow:0 0 0 3px #eee5f5}
    <p>※Google Driveとの自動連携ではありません。ファイルのアップロード・ダウンロードは手動で行います。復元前には、現在の日記もバックアップしておくと安心です。</p>
   </div>
  </details>
- <div class="backup-reminder" id="backupReminder"><strong>大切な日記を守りましょう</strong><span id="backupReminderText">定期的にスマホ以外の場所にもバックアップを保存することをおすすめします。</span><div class="reminder-actions"><button type="button" class="secondary" id="reminderBackup">今すぐバックアップ</button><button type="button" class="secondary" id="reminderLater">あとで</button></div></div>
 </section>
 <section id="diaryView" class="hidden">
  <button class="secondary" id="diaryBack">← カレンダーに戻る</button>
@@ -330,85 +328,130 @@ $('diaryPage').addEventListener('click',async e=>{
 $('diaryBack').onclick=()=>showTab('calendar');
 
 // 日記・写真・タグ履歴をひとつのJSONにまとめて保存する
-const BACKUP_META_KEY='hibi_diary_backup_meta_v1';
-const REMINDER_LATER_KEY='hibi_diary_backup_reminder_later_v1';
-function readBackupMeta(){try{return JSON.parse(localStorage.getItem(BACKUP_META_KEY)||'null')}catch(e){return null}}
+// バックアップ履歴とファイル名発行回数は、日記本体とは別のIndexedDBに保存する
+const BACKUP_META_DB='hibi_diary_backup_meta_db_v1',BACKUP_META_STORE='meta';
+let backupMetaDB=null,backupMetaCache=null;
+function openBackupMetaDB(){return new Promise((resolve,reject)=>{const r=indexedDB.open(BACKUP_META_DB,1);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains(BACKUP_META_STORE))r.result.createObjectStore(BACKUP_META_STORE,{keyPath:'key'})};r.onsuccess=()=>{backupMetaDB=r.result;backupMetaDB.onversionchange=()=>backupMetaDB.close();resolve(backupMetaDB)};r.onerror=()=>reject(r.error||new Error('バックアップ履歴用の保存領域を開けませんでした'));r.onblocked=()=>reject(new Error('バックアップ履歴用の保存領域が別の画面で使用中です。ほかの「日々のかけら」を閉じてから再読み込みしてください'))})}
+function readBackupMeta(){return backupMetaCache}
+function getBackupMetaRecord(key){return new Promise((resolve,reject)=>{const r=backupMetaDB.transaction(BACKUP_META_STORE).objectStore(BACKUP_META_STORE).get(key);r.onsuccess=()=>resolve(r.result||null);r.onerror=()=>reject(r.error||new Error('バックアップ履歴を読み込めませんでした'))})}
+function putBackupMetaRecord(record){return new Promise((resolve,reject)=>{const tx=backupMetaDB.transaction(BACKUP_META_STORE,'readwrite');tx.objectStore(BACKUP_META_STORE).put(record);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error||new Error('バックアップ履歴を保存できませんでした'));tx.onabort=()=>reject(tx.error||new Error('履歴の保存が中断されました'))})}
+// 発行番号は読み取りと書き込みを同じトランザクションで行い、保存操作の前に確保する。
+function reserveBackupSequence(counterKey){return new Promise((resolve,reject)=>{const tx=backupMetaDB.transaction(BACKUP_META_STORE,'readwrite'),store=tx.objectStore(BACKUP_META_STORE);let sequence=null;const request=store.get(counterKey);request.onsuccess=()=>{sequence=(Number(request.result?.count)||0)+1;store.put({key:counterKey,count:sequence,updatedAt:new Date().toISOString()})};request.onerror=()=>{try{tx.abort()}catch(_){}reject(request.error||new Error('バックアップ番号を読み込めませんでした'))};tx.oncomplete=()=>resolve(sequence);tx.onerror=()=>reject(tx.error||new Error('バックアップ番号を保存できませんでした'));tx.onabort=()=>reject(tx.error||new Error('バックアップ番号の確保が中断されました'))})}
+async function initBackupMeta(){await openBackupMetaDB();backupMetaCache=await getBackupMetaRecord('lastSuccess');updateBackupInfo();updateBackupReminder();$('backupBtn').disabled=false;$('backupBtn').textContent='バックアップ'}
 function formatBackupDate(value){if(!value)return 'まだありません';const d=new Date(value);if(Number.isNaN(d.getTime()))return '不明';return `${d.getFullYear()}年${d.getMonth()+1}月${d.getDate()}日 ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`}
 function updateBackupInfo(){const m=readBackupMeta();$('backupInfo').textContent=m?.confirmed===true?`前回のバックアップ保存確認：${formatBackupDate(m.createdAt)} ／ 日記 ${m.count}件`:'保存確認済みのバックアップ履歴：まだありません';}
-function updateBackupReminder(){const m=readBackupMeta(),now=Date.now(),last=m?.confirmed===true&&m.createdAt?new Date(m.createdAt).getTime():0,days=last?Math.floor((now-last)/86400000):9999,later=Number(localStorage.getItem(REMINDER_LATER_KEY)||0);const box=$('backupReminder');if(later&&new Date(later).toDateString()===new Date().toDateString()){box.style.display='none';return}if(days>=7){box.style.display='block';$('backupReminderText').textContent=last?(days>=14?`保存確認済みのバックアップから${days}日経っています。バックアップファイルをスマホ以外の安全な場所にも保存してください。`:`保存確認済みのバックアップから${days}日経っています。バックアップファイルを別の安全な場所にも保存することをおすすめします。`):'保存確認済みのバックアップ履歴がありません。まずはバックアップを作成してください。'}else{box.style.display='none'}}
+function updateBackupReminder(){const m=readBackupMeta(),now=Date.now(),last=m?.confirmed===true&&m.createdAt?new Date(m.createdAt).getTime():0,days=last?Math.floor((now-last)/86400000):9999;const box=$('backupReminder');if(days>=7){box.style.display='block';$('backupReminderText').textContent=last?(days>=14?`保存確認済みのバックアップから${days}日経っています。バックアップファイルをスマホ以外の安全な場所にも保存してください。`:`保存確認済みのバックアップから${days}日経っています。バックアップファイルを別の安全な場所にも保存することをおすすめします。`):'保存確認済みのバックアップ履歴がありません。まずはバックアップを作成してください。'}else{box.style.display='none'}}
 async function downloadDiaryBackup(entries=null,suffix=''){
- const diaryEntries=entries||await all();
+ const diaryEntries=entries===null?await all():entries;
  if(!Array.isArray(diaryEntries))throw new Error('日記データを読み込めませんでした');
+ if(!backupMetaDB)throw new Error('バックアップ履歴の保存領域を準備できませんでした。ページを再読み込みして、もう一度お試しください。');
  let tagHistory=[];try{tagHistory=JSON.parse(localStorage.getItem('hibi_diary_tags')||'[]')}catch(e){}
  const now=new Date(),stamp=`${String(now.getFullYear()).slice(-2)}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}`;
  const time=`${String(now.getHours()).padStart(2,'0')}${String(now.getMinutes()).padStart(2,'0')}`;
- const previous=readBackupMeta(),previousDate=previous?.confirmed===true&&previous.createdAt?new Date(previous.createdAt):null;
- const sameDay=previousDate&&!Number.isNaN(previousDate.getTime())&&previousDate.getFullYear()===now.getFullYear()&&previousDate.getMonth()===now.getMonth()&&previousDate.getDate()===now.getDate();
- const fileName=`日かけ_${stamp}${sameDay?'_'+time:''}${suffix}.json`;
+ // 発行回数は成功履歴とは別に管理し、保存失敗や同一分内の連続操作でも名前を重複させない。
+ const counterKey=`issued_${stamp}`;
+ // 保存ダイアログを開く前に番号を確保する。キャンセル時も番号を戻さず、同名ファイルの再発行を防ぐ。
+ const sequence=await reserveBackupSequence(counterKey);
+ const suffixTime=sequence===1?'':`_${time}${sequence>2?'_'+sequence:''}`;
+ const fileName=`日かけ_${stamp}${suffixTime}${suffix}.json`;
  const pack={app:'日々のかけら',version:1,exportedAt:now.toISOString(),entries:diaryEntries,tagHistory};
  const blob=new Blob([JSON.stringify(pack)],{type:'application/json'});
- if(blob.size<100)throw new Error('バックアップデータが小さすぎます。日記データを確認してください');
- // 保存ダイアログ対応ブラウザでは、書き込み完了後にのみ成功履歴を記録する
+ if(blob.size<100)throw new Error('バックアップデータを作成できませんでした。日記データを確認してください');
+
+ // 対応ブラウザではファイルへの書き込みとclose完了を確認する。
  if(typeof window.showSaveFilePicker==='function'){
   const handle=await window.showSaveFilePicker({suggestedName:fileName,types:[{description:'日々のかけら バックアップ',accept:{'application/json':['.json']}}]});
   const writable=await handle.createWritable();
   try{await writable.write(blob);await writable.close();}
-  catch(err){try{await writable.abort()}catch(_){}throw err;}
+  catch(err){try{await writable.abort()}catch(_){}throw new Error(`ファイルへの書き込みに失敗しました：${err.message||'保存先を確認してください'}`);}
  }else{
-  // 保存完了をブラウザから取得できない場合は、利用者の確認後にのみ成功扱いにする
   const url=URL.createObjectURL(blob),a=document.createElement('a');
   a.href=url;a.download=fileName;document.body.appendChild(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),60000);
-  const confirmed=confirm(`バックアップのダウンロードを開始しました。\n\nファイル名：${fileName}\n\nダウンロード一覧を確認し、このファイルが端末に保存されたことを確認できましたか？\n\n「OK」：保存できた（成功履歴に記録）\n「キャンセル」：確認できない／保存できていない`);
-  if(!confirmed)throw new Error('保存を確認できなかったため、成功履歴には記録していません。ダウンロード一覧を確認して、もう一度バックアップしてください。');
+  const confirmed=confirm(`バックアップのダウンロードを開始しました。\n\nファイル名：${fileName}\n\nスマホの「ダウンロード」フォルダに、このファイルが保存されたことを確認できましたか？\n\n「OK」：保存できた\n「キャンセル」：確認できない／保存できていない`);
+  if(!confirmed)throw new Error('保存を確認できなかったため、バックアップ履歴は更新していません。ダウンロードフォルダを確認してください。');
  }
- const meta={confirmed:true,createdAt:now.toISOString(),count:diaryEntries.length,fileName,size:blob.size};
- localStorage.setItem(BACKUP_META_KEY,JSON.stringify(meta));localStorage.removeItem(REMINDER_LATER_KEY);updateBackupInfo();updateBackupReminder();
+ const meta={key:'lastSuccess',confirmed:true,createdAt:now.toISOString(),count:diaryEntries.length,fileName,size:blob.size};
+ try{
+  await putBackupMetaRecord(meta);
+  backupMetaCache=meta;
+  updateBackupInfo();updateBackupReminder();
+ }catch(err){
+  throw new Error('ファイルは保存できましたが、アプリ内のバックアップ履歴を記録できませんでした。次回起動時に履歴が表示されない可能性があります。');
+ }
  return meta;
 }
 $('backupBtn').onclick=async()=>{
- try{const m=await downloadDiaryBackup();alert(`バックアップの保存を確認しました。\n\nファイル名：${m.fileName}\n日記：${m.count}件\nサイズ：約${(m.size/1024).toFixed(1)} KB\n\n必要に応じて、別の安全な場所にも保管してください。`);}
- catch(e){if(e?.name==='AbortError')return;alert(`バックアップの保存を確認できませんでした。\n${e.message||'空き容量やブラウザの状態を確認してください。'}\n\n成功履歴は更新していません。`);}
+ const button=$('backupBtn');
+ if(button.disabled||!backupMetaDB){alert('バックアップの準備がまだ完了していません。少し待ってから再度お試しください。');return;}
+ button.disabled=true;button.textContent='保存中…';
+ try{
+  const m=await downloadDiaryBackup();
+  alert(`バックアップファイルを保存しました。\n\nファイル名：${m.fileName}\n日記：${m.count}件\nサイズ：約${(m.size/1024).toFixed(1)} KB\n\nダウンロードフォルダにファイルがあることを確認してください。別の安全な場所にも保管すると安心です。`);
+ }catch(e){
+  if(e?.name!=='AbortError')alert(`バックアップを完了できませんでした。\n${e.message||'保存先やブラウザの状態を確認してください。'}\n\nバックアップ履歴は更新していません。`);
+ }finally{button.disabled=false;button.textContent='バックアップ';}
 };
-$('reminderBackup').onclick=()=>$('backupBtn').click();
-$('reminderLater').onclick=()=>{localStorage.setItem(REMINDER_LATER_KEY,String(Date.now()));$('backupReminder').style.display='none'};
-updateBackupInfo();updateBackupReminder();
 $('restoreBtn').onclick=()=> $('restoreFile').click();
 $('restoreFile').onchange=async e=>{
  const file=e.target.files[0];if(!file)return;
+ let stage='ファイルの読み込み';
  try{
-  const data=JSON.parse(await file.text());
-  if(data.app!=='日々のかけら'||data.version!==1||!Array.isArray(data.entries))throw Error('format');
+  const text=await file.text();
+  let data;
+  try{data=JSON.parse(text)}catch(_){throw new Error('選択したファイルはJSONとして読み取れません。日々のかけらのバックアップファイルを選んでください。')}
+  stage='バックアップ形式の確認';
+  if(data.app!=='日々のかけら'||data.version!==1||!Array.isArray(data.entries)){
+   throw new Error('このファイルは「日々のかけら」の対応するバックアップ形式ではありません。別のファイルを選んでください。');
+  }
   const valid=data.entries.every(x=>x&&typeof x.id==='string'&&typeof x.date==='string'&&typeof x.title==='string'&&typeof x.body==='string'&&Array.isArray(x.tags)&&(!('photo' in x)||x.photo===null||typeof x.photo==='string'));
-  if(!valid)throw Error('data');
-  const choice=prompt(`バックアップの${data.entries.length}件の日記を復元します。
-
-1：現在の日記を置き換える
-2：現在の日記に追加する
-
-番号を入力してください。キャンセルで中止します。`);
+  if(!valid)throw new Error('バックアップ内の日記データの形式を確認できませんでした。ファイルが壊れていないか確認してください。');
+  const choice=prompt(`バックアップの${data.entries.length}件の日記を復元します。\n\n1：現在の日記を置き換える\n2：現在の日記に追加する\n\n番号を入力してください。キャンセルで中止します。`);
   if(choice!=='1'&&choice!=='2')return;
   const current=await all();
-  await downloadDiaryBackup(current,'_復元前');
+  if(current.length>0){
+   stage='復元前の日記のバックアップ';
+   try{await downloadDiaryBackup(current,'_復元前');}
+   catch(err){
+    if(err?.name==='AbortError')throw new Error('復元前のバックアップがキャンセルされたため、復元は実行していません。');
+    throw new Error(`復元前の日記を保護するバックアップを作成できなかったため、復元を中止しました。\n${err.message||'保存先を確認してください'}`);
+   }
+  }
+  stage='日記データの書き込み';
   await new Promise((resolve,reject)=>{
    const tx=db.transaction(STORE,'readwrite'),store=tx.objectStore(STORE);
    if(choice==='1'){store.clear();data.entries.forEach(entry=>store.put(entry));}
-   else{const ids=new Set(current.map(x=>x.id));data.entries.forEach(entry=>{const copy={...entry};if(ids.has(copy.id))copy.id=`${copy.id}_復元_${Date.now()}_${Math.random().toString(36).slice(2,6)}`;ids.add(copy.id);store.put(copy);});}
-   tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('restore aborted'));
+   else{
+    const ids=new Set(current.map(x=>x.id));
+    data.entries.forEach(entry=>{
+     const copy={...entry};
+     if(ids.has(copy.id))copy.id=`${copy.id}_復元_${Date.now()}_${Math.random().toString(36).slice(2,6)}`;
+     ids.add(copy.id);store.put(copy);
+    });
+   }
+   tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error||new Error('データベースへの書き込みに失敗しました'));tx.onabort=()=>reject(tx.error||new Error('書き込みが中断されました'));
   });
-  if(choice==='1'){const tags=Array.isArray(data.tagHistory)?data.tagHistory.filter(x=>typeof x==='string'):[];localStorage.setItem('hibi_diary_tags',JSON.stringify(tags));}
-  else{const oldTags=JSON.parse(localStorage.getItem('hibi_diary_tags')||'[]'),newTags=Array.isArray(data.tagHistory)?data.tagHistory.filter(x=>typeof x==='string'):[];localStorage.setItem('hibi_diary_tags',JSON.stringify([...new Set([...newTags,...oldTags])]));}
+  stage='タグ履歴の復元';
+  if(choice==='1'){
+   const tags=Array.isArray(data.tagHistory)?data.tagHistory.filter(x=>typeof x==='string'):[];
+   localStorage.setItem('hibi_diary_tags',JSON.stringify(tags));
+  }else{
+   let oldTags=[];try{oldTags=JSON.parse(localStorage.getItem('hibi_diary_tags')||'[]')}catch(_){}
+   const newTags=Array.isArray(data.tagHistory)?data.tagHistory.filter(x=>typeof x==='string'):[];
+   localStorage.setItem('hibi_diary_tags',JSON.stringify([...new Set([...newTags,...oldTags])]));
+  }
   if(draftDB)await clearDraft();
   selectedDiaryDate=null;$('search').value='';
   await renderCalendar();
-  alert(`${data.entries.length}件の日記を${choice==='1'?'置き換え':'追加'}で復元しました。写真も確認してね。`);
- }catch(err){alert('復元できませんでした。このアプリで作成したバックアップファイルか、ファイルの内容を確認してね。');}
- finally{e.target.value='';}
+  alert(`${data.entries.length}件の日記を${choice==='1'?'置き換え':'追加'}で復元しました。日記と写真が戻っているか確認してください。`);
+ }catch(err){
+  alert(`復元できませんでした。\n\n失敗した段階：${stage}\n${err.message||'原因を特定できませんでした。'}\n\n現在の日記データは、復元処理が完了するまでは変更していません。`);
+ }finally{e.target.value='';}
 };
 async function render(){let rawQ=$('search').value.toLowerCase().trim(),q=rawQ.replace(/^#+/, '').trim(),items=await all();items=items.filter(x=>!q||[x.title,x.body,(x.tags||[]).join(' ')].join(' ').toLowerCase().includes(q));$('calendarSearchResults').classList.toggle('hidden',!rawQ);$('calendarSearchResults').innerHTML=rawQ?(items.length?items.map(x=>`<article class=\"entry\" data-open=\"${esc(x.id)}\"><div>${x.photo?`<img class=\"thumb\" src=\"${x.photo}\" alt=\"\">`:`<div class=\"thumb\" style=\"display:grid;place-items:center;color:#b6aa9b;font-family:Georgia;font-size:25px\">✧</div>`}</div><div><div class=\"date\">${esc(x.date)}</div><h3>${esc(x.title||'タイトルなし')}</h3><p>${esc(x.body)}</p><div class=\"tags\">${(x.tags||[]).map(t=>`<span class=\"tag\">#${esc(t)}</span>`).join('')}</div></div></article>`).join(''):'<div class=\"empty\">該当する日記はありません。</div>'):''}
 $('calendarSearchResults').onclick=async e=>{let card=e.target.closest('[data-open]');if(!card)return;const found=(await all()).find(x=>x.id===card.dataset.open);if(!found)return;selectedDiaryDate=found.date;showTab('diary')};
 $('search').oninput=render;$('clearSearch').onclick=()=>{$('search').value='';render()};
-openDB().then(async()=>{renderCalendar();try{await openDraftDB();await recoverDraft()}catch(err){setDraftStatus('自動保存を開始できませんでした。通常の「保存」機能はそのまま使えます。')}}).catch(()=>{$('calendarView').innerHTML='<div class="empty">このブラウザでは保存領域を開けませんでした。Chromeで開いて試してね。</div>'});
+openDB().then(async()=>{renderCalendar();try{await initBackupMeta()}catch(err){console.warn('バックアップ履歴を初期化できませんでした:',err);$('backupBtn').disabled=true;$('backupBtn').textContent='利用できません';$('backupInfo').textContent='バックアップ機能の準備に失敗しました。日記データはそのままです。ページを再読み込みしても改善しない場合は、バックアップを実行せずサポートにご相談ください。'}try{await openDraftDB();await recoverDraft()}catch(err){setDraftStatus('自動保存を開始できませんでした。通常の「保存」機能はそのまま使えます。')}}).catch(()=>{$('calendarView').innerHTML='<div class="empty">このブラウザでは保存領域を開けませんでした。Chromeで開いて試してね。</div>'});
 </script>
 <script>
 if ('serviceWorker' in navigator) {
